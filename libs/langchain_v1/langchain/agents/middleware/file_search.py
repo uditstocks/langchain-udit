@@ -189,15 +189,20 @@ class FilesystemFileSearchMiddleware(AgentMiddleware[AgentState[ResponseT], Cont
 
             # Use pathlib glob
             matching: list[tuple[str, str]] = []
-            for match in base_full.glob(pattern):
-                # Re-check containment after resolving so an in-root symlink that
-                # points outside the root is never enumerated.
-                if match.is_file() and _is_within_root(match, self.root_path):
-                    # Convert to virtual path
-                    virtual_path = "/" + str(match.relative_to(self.root_path))
-                    stat = match.stat()
-                    modified_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
-                    matching.append((virtual_path, modified_at))
+            try:
+                for match in base_full.glob(pattern):
+                    # Re-check containment after resolving so an in-root symlink that
+                    # points outside the root is never enumerated.
+                    if match.is_file() and _is_within_root(match, self.root_path):
+                        # Convert to virtual path
+                        virtual_path = "/" + str(match.relative_to(self.root_path))
+                        stat = match.stat()
+                        modified_at = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+                        matching.append((virtual_path, modified_at))
+            except ValueError as e:
+                # `Path.glob` rejects some patterns, such as an empty one or, before
+                # Python 3.13, `**` mixed with other characters (`**.py`).
+                return f"Invalid glob pattern: {e}"
 
             if not matching:
                 return "No files found"

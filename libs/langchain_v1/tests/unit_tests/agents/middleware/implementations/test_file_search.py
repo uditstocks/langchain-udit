@@ -1,6 +1,7 @@
 """Unit tests for file search middleware."""
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -211,6 +212,34 @@ class TestFilesystemGlobSearch:
         result = middleware.glob_search.func(pattern="*.py", path="/nonexistent")
 
         assert result == "No files found"
+
+    def test_glob_empty_pattern_returns_error_message(self, tmp_path: Path) -> None:
+        """A pattern `Path.glob` rejects is reported to the model, not raised."""
+        (tmp_path / "file.py").write_text("content", encoding="utf-8")
+
+        middleware = FilesystemFileSearchMiddleware(root_path=str(tmp_path))
+
+        assert isinstance(middleware.glob_search, StructuredTool)
+        assert middleware.glob_search.func is not None
+        result = middleware.glob_search.func(pattern="")
+
+        assert result.startswith("Invalid glob pattern:")
+
+    def test_glob_double_star_inside_segment_does_not_raise(self, tmp_path: Path) -> None:
+        """`**.py` raises in `Path.glob` before Python 3.13 and matches like `*.py` after."""
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "app.py").write_text("content", encoding="utf-8")
+
+        middleware = FilesystemFileSearchMiddleware(root_path=str(tmp_path))
+
+        assert isinstance(middleware.glob_search, StructuredTool)
+        assert middleware.glob_search.func is not None
+        result = middleware.glob_search.func(pattern="src/**.py")
+
+        if sys.version_info < (3, 13):
+            assert result.startswith("Invalid glob pattern:")
+        else:
+            assert result == "/src/app.py"
 
     def test_glob_results_sorted_by_mtime_desc(self, tmp_path: Path) -> None:
         """Results must be ordered newest-first, as documented."""
