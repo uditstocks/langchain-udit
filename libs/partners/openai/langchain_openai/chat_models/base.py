@@ -157,7 +157,9 @@ from typing_extensions import override
 
 from langchain_openai._version import __version__
 from langchain_openai.chat_models._client_utils import (
+    _aenter_stream_with_open_timeout,
     _astream_with_chunk_timeout,
+    _await_stream_open,
     _build_proxied_async_httpx_client,
     _build_proxied_sync_httpx_client,
     _float_env,
@@ -1060,6 +1062,9 @@ class BaseChatOpenAI(BaseChatModel):
     _langsmith_gateway_headers: dict[str, str] | None = PrivateAttr(default=None)
     """Headers from `langsmith_gateway`, sent by the client but never serialized."""
 
+    _openai_api_default: bool = PrivateAttr(default=False)
+    """Whether requests go to OpenAI's own API with the default client."""
+
     default_query: Mapping[str, object] | None = None
 
     # Configure a custom httpx client. See the
@@ -1153,6 +1158,13 @@ class BaseChatOpenAI(BaseChatModel):
 
     Applies to async invocations only (`astream`, `ainvoke` with streaming,
     etc.). Sync streaming (`stream`) is not affected.
+
+    Opening the stream (waiting for response headers) gets a single timeout
+    that includes all SDK retries and delays between attempts. If that budget
+    expires, even during a retry delay after a rate limit, the call raises
+    `StreamChunkTimeoutError` with `chunks_received=0` rather than an SDK error
+    such as `openai.RateLimitError`. The first chunk and each subsequent chunk
+    get their own timeout once the stream is open.
 
     Fires between content chunks yielded by the openai SDK's streaming iterator
     (i.e., each call to `__anext__` on the response). Crucially, this is
@@ -1477,13 +1489,13 @@ class BaseChatOpenAI(BaseChatModel):
         if self._langsmith_gateway_headers is None:
             self._langsmith_gateway_headers = _gateway_headers()
 
-        # Enable stream_usage by default if using default base URL and client,
-        # or when the base URL was set by the LangSmith gateway (which proxies
-        # to OpenAI and supports streaming token usage).
-        if all(
+        # Treat the endpoint as OpenAI's own API if using default base URL and
+        # client, or when the base URL was set by the LangSmith gateway (which
+        # proxies to OpenAI). There, enable streaming token usage and require a
+        # finish signal by default.
+        self._openai_api_default = all(
             getattr(self, key, None) is None
             for key in (
-                "stream_usage",
                 "openai_proxy",
                 "client",
                 "root_client",
@@ -1495,7 +1507,8 @@ class BaseChatOpenAI(BaseChatModel):
         ) and (
             _base_url_from_gateway
             or (self.openai_api_base is None and "OPENAI_BASE_URL" not in os.environ)
-        ):
+        )
+        if self.stream_usage is None and self._openai_api_default:
             self.stream_usage = True
 
         # Resolve API key from SecretStr or Callable
@@ -1834,18 +1847,22 @@ class BaseChatOpenAI(BaseChatModel):
         base_generation_info: dict = {}
         try:
             if self.include_response_headers or self._uses_gateway:
-                raw_context_manager = (
-                    await self.root_async_client.with_raw_response.responses.create(
+                raw_context_manager = await _await_stream_open(
+                    self.root_async_client.with_raw_response.responses.create(
                         **payload
-                    )
+                    ),
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
                 )
                 context_manager = raw_context_manager.parse()
                 if self.include_response_headers:
                     headers = {"headers": dict(raw_context_manager.headers)}
                 _add_gateway_metadata(base_generation_info, raw_context_manager)
             else:
-                context_manager = await self.root_async_client.responses.create(
-                    **payload
+                context_manager = await _await_stream_open(
+                    self.root_async_client.responses.create(**payload),
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
                 )
             original_schema_obj = kwargs.get("response_format")
 
@@ -2071,6 +2088,17 @@ class BaseChatOpenAI(BaseChatModel):
         _add_gateway_metadata(generation_info, raw_response)
         return self._create_chat_result(response, generation_info)
 
+    def _requires_finish_signal(self) -> bool:
+        """Require a finish signal by default only on OpenAI's own API.
+
+        OpenAI always ends a stream with a `finish_reason` (Chat Completions) or
+        a `response.completed` / `response.incomplete` event (Responses API).
+        OpenAI-compatible servers behind a custom `base_url` or client may not.
+        """
+        if self.require_finish_signal is not None:
+            return self.require_finish_signal
+        return self._openai_api_default
+
     def _use_responses_api(self, payload: dict) -> bool:
         if isinstance(self.use_responses_api, bool):
             return self.use_responses_api
@@ -2100,6 +2128,7 @@ class BaseChatOpenAI(BaseChatModel):
         messages = self._convert_input(input_).to_messages()
         if stop is not None:
             kwargs["stop"] = stop
+        default_strict_off = not kwargs.pop(_LEAVE_STRICT_UNSET_KWARG, False)
 
         payload = {**self._default_params, **kwargs}
 
@@ -2109,9 +2138,13 @@ class BaseChatOpenAI(BaseChatModel):
                 payload_to_use = last_messages if previous_response_id else messages
                 if previous_response_id:
                     payload["previous_response_id"] = previous_response_id
-                payload = _construct_responses_api_payload(payload_to_use, payload)
+                payload = _construct_responses_api_payload(
+                    payload_to_use, payload, default_strict_off=default_strict_off
+                )
             else:
-                payload = _construct_responses_api_payload(messages, payload)
+                payload = _construct_responses_api_payload(
+                    messages, payload, default_strict_off=default_strict_off
+                )
         else:
             payload["messages"] = [
                 _convert_message_to_dict(_convert_from_v1_to_chat_completions(m))
@@ -2265,18 +2298,28 @@ class BaseChatOpenAI(BaseChatModel):
                 response_stream = self.root_async_client.beta.chat.completions.stream(
                     **payload
                 )
-                context_manager = response_stream
+                context_manager = _aenter_stream_with_open_timeout(
+                    response_stream,
+                    self.stream_chunk_timeout,
+                    model_name=self.model_name,
+                )
             else:
                 if self.include_response_headers or self._uses_gateway:
-                    raw_response = await self.async_client.with_raw_response.create(
-                        **payload
+                    raw_response = await _await_stream_open(
+                        self.async_client.with_raw_response.create(**payload),
+                        self.stream_chunk_timeout,
+                        model_name=self.model_name,
                     )
                     response = raw_response.parse()
                     if self.include_response_headers:
                         base_generation_info = {"headers": dict(raw_response.headers)}
                     _add_gateway_metadata(base_generation_info, raw_response)
                 else:
-                    response = await self.async_client.create(**payload)
+                    response = await _await_stream_open(
+                        self.async_client.create(**payload),
+                        self.stream_chunk_timeout,
+                        model_name=self.model_name,
+                    )
                 context_manager = response
             async with context_manager as response:
                 is_first_chunk = True
@@ -2617,7 +2660,10 @@ class BaseChatOpenAI(BaseChatModel):
                 provided in the tool definition. The input schema will also be validated according to the
                 [supported schemas](https://platform.openai.com/docs/guides/structured-outputs/supported-schemas?api-mode=responses#supported-schemas).
                 If `False`, input schema will not be validated and model output will not
-                be validated. If `None`, `strict` argument will not be passed to the model.
+                be validated. If `None`, `strict` is not passed to the Chat Completions
+                API, and the Responses API gets `strict: False`. The Responses API
+                otherwise converts tools to strict mode, which makes every parameter
+                required, so the model invents values for optional parameters.
             parallel_tool_calls: Set to `False` to disable parallel tool use.
                 Defaults to `None` (no specification, which allows parallel tool use).
             response_format: Optional schema to format model response. If provided
@@ -2765,7 +2811,9 @@ class BaseChatOpenAI(BaseChatModel):
                     Input schema will not be validated and model output will not be
                     validated.
                 - `None`:
-                    `strict` argument will not be passed to the model.
+                    `strict` argument will not be passed to the model. With
+                    `method='function_calling'` on the Responses API, OpenAI
+                    then applies strict mode to the tool by default.
 
             tools:
                 A list of tool-like objects to bind to the chat model. Requires that:
@@ -2889,6 +2937,8 @@ class BaseChatOpenAI(BaseChatModel):
                     **kwargs,
                 }
             )
+            if strict is None:
+                bind_kwargs[_LEAVE_STRICT_UNSET_KWARG] = True
 
             llm = self.bind_tools([schema], **bind_kwargs)
             if is_pydantic_schema:
@@ -4027,7 +4077,9 @@ class ChatOpenAI(BaseChatOpenAI):  # type: ignore[override]
                     Input schema will not be validated and model output will not be
                     validated.
                 - `None`:
-                    `strict` argument will not be passed to the model.
+                    `strict` argument will not be passed to the model. With
+                    `method='function_calling'` on the Responses API, OpenAI
+                    then applies strict mode to the tool by default.
 
                 If schema is specified via `TypedDict` or JSON schema, `strict` is not
                 enabled by default. Pass `strict=True` to enable it.
@@ -4834,8 +4886,30 @@ def _get_last_messages(
     return messages, None
 
 
+_LEAVE_STRICT_UNSET_KWARG = "_leave_strict_unset"
+"""Private kwarg that turns off `_default_strict_off` for one request.
+
+`with_structured_output(method="function_calling")` sets it when `strict` is
+`None`, so its tool keeps the Responses API's implicit strict mode: the output
+is still checked against the schema, as it was before `strict: False` became the
+default. Popped in `_get_request_payload` before the payload reaches the SDK.
+"""
+
+
+def _default_strict_off(tool: dict) -> dict:
+    """Send a Responses function tool with `strict: False` unless it sets `strict`.
+
+    The Responses API converts a function tool sent without `strict` to strict mode,
+    which makes every parameter required: the model then fills in optional parameters
+    it would have left out, inventing a value (often `""`) for one with no default.
+    """
+    if tool.get("strict") is not None:
+        return tool
+    return {**tool, "strict": False}
+
+
 def _construct_responses_api_payload(
-    messages: Sequence[BaseMessage], payload: dict
+    messages: Sequence[BaseMessage], payload: dict, *, default_strict_off: bool = True
 ) -> dict:
     # Rename legacy parameters
     for legacy_token_param in ["max_tokens", "max_completion_tokens"]:
@@ -4868,7 +4942,16 @@ def _construct_responses_api_payload(
             # responses api: {"type": "function", "name": "...", "description": "...", "parameters": {...}, "strict": ...}  # noqa: E501
             if tool["type"] == "function" and "function" in tool:
                 extra = {k: v for k, v in tool.items() if k not in ("type", "function")}
-                new_tools.append({"type": "function", **tool["function"], **extra})
+                function_tool = {"type": "function", **tool["function"], **extra}
+                new_tools.append(
+                    _default_strict_off(function_tool)
+                    if default_strict_off
+                    else function_tool
+                )
+            elif tool["type"] == "function":
+                new_tools.append(
+                    _default_strict_off(tool) if default_strict_off else tool
+                )
             else:
                 if tool["type"] == "image_generation":
                     # Handle partial images (not yet supported)
